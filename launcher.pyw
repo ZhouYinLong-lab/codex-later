@@ -1,25 +1,31 @@
 """Windows desktop interface for scheduling a message in an existing Codex chat."""
 
 import argparse
+from collections import Counter
 from datetime import datetime, timedelta
 import os
 from pathlib import Path
 import queue
+import sys
 import threading
 import tkinter as tk
 from tkinter import messagebox, ttk
 
 from night_queue import DEFAULT_DATA, DEFAULT_START, QueueError
-from scheduled_messages import (OPERATION_ERRORS, add_message, cancel_message, chat_title, fetch_chats,
-                                messages, result_dir)
+from scheduled_messages import (OPERATION_ERRORS, SCHEDULER_FLAG, add_message, cancel_message, chat_title,
+                                fetch_chat_catalog, main as scheduler_main, messages, result_dir)
 
 
 BG = "#eff2f6"
+APP_ICON = Path(__file__).resolve().parent / "assets" / "codex-later.ico"
 WHITE = "#ffffff"
 INK = "#19283a"
 MUTED = "#506175"
 ACCENT = "#1a59cc"
 FONT = ("Microsoft YaHei UI", 10)
+CHAT_PAGE_SIZE = 60
+ALL_CHATS = object()
+PROJECTLESS = "无项目"
 GUI_ERRORS = OPERATION_ERRORS + (ValueError,)
 STATES = {"queued": "待发送", "running": "运行中", "done": "已完成", "cancelled": "已取消",
           "interrupted": "待确认", "expired": "已过期", "failed": "失败"}
@@ -37,13 +43,14 @@ class SchedulerApp:
         self.root = root
         self.data = data
         self.chats = {}
+        self.projects = {}
+        self.project_ids = [ALL_CHATS]
+        self.visible_count = CHAT_PAGE_SIZE
         self.scheduled = {}
-        self.cursor = None
-        self.search_term = ""
         self.results = queue.Queue()
         self.search = tk.StringVar()
         self.connection = tk.StringVar(value="正在读取 Codex 聊天…")
-        self.target = tk.StringVar(value="从左侧选择聊天")
+        self.target = tk.StringVar(value="从左侧选择项目和对话")
         self.target_path = tk.StringVar()
         self.notice = tk.StringVar(value="发送前检查额度。因离线、繁忙或额度不足而错过时，最多补发 1 小时。")
         day, hour, minute = date_fields(datetime.now())
@@ -53,6 +60,8 @@ class SchedulerApp:
         self.writable = tk.BooleanVar()
 
         root.title("Codex Later")
+        if APP_ICON.is_file():
+            root.iconbitmap(str(APP_ICON))
         root.geometry("1140x760")
         root.minsize(960, 680)
         root.configure(background=BG)
@@ -114,18 +123,26 @@ class SchedulerApp:
 
         chat_card = ttk.Frame(workspace, style="Card.TFrame", padding=16)
         chat_card.grid(row=0, column=0, sticky="nsew", padx=(0, 7), pady=(0, 12))
-        ttk.Label(chat_card, text="选择聊天", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(chat_card, text="选择项目和对话", style="Title.TLabel").pack(anchor="w")
+        project_bar = ttk.Frame(chat_card, style="Card.TFrame")
+        project_bar.pack(fill="x", pady=(10, 0))
+        ttk.Label(project_bar, text="项目", style="Muted.TLabel").pack(side="left", padx=(0, 6))
+        self.project_box = ttk.Combobox(project_bar, state="readonly", values=("全部项目",))
+        self.project_box.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        self.project_box.current(0)
+        self.project_box.bind("<<ComboboxSelected>>", lambda _: self.filter_chats())
+        self.refresh_button = ttk.Button(project_bar, text="刷新", command=self.load_chats)
+        self.refresh_button.pack(side="left")
         search_bar = ttk.Frame(chat_card, style="Card.TFrame")
-        search_bar.pack(fill="x", pady=(10, 8))
+        search_bar.pack(fill="x", pady=(6, 8))
         search_entry = ttk.Entry(search_bar, textvariable=self.search)
         search_entry.pack(side="left", fill="x", expand=True, padx=(0, 6))
-        search_entry.bind("<Return>", lambda _: self.load_chats())
-        self.search_button = ttk.Button(search_bar, text="搜索 / 刷新", command=self.load_chats)
-        self.search_button.pack(side="left")
-        chat_view, self.chat_table = self.table(chat_card, (("chat", "聊天标题", 190, True),
-                                                            ("cwd", "目录", 120, True)), 4)
+        search_entry.bind("<Return>", lambda _: self.filter_chats())
+        ttk.Button(search_bar, text="搜索对话", command=self.filter_chats).pack(side="left")
+        chat_view, self.chat_table = self.table(chat_card, (("chat", "对话标题", 190, True),
+                                                            ("project", "项目", 115, True)), 3)
         self.chat_table.bind("<<TreeviewSelect>>", self.on_chat_selection)
-        self.more_button = ttk.Button(chat_card, text="加载更多", command=lambda: self.load_chats(more=True))
+        self.more_button = ttk.Button(chat_card, text="显示更多", command=lambda: self.filter_chats(more=True))
         self.more_button.pack(side="bottom", anchor="e", pady=(8, 0))
         self.more_button.state(["disabled"])
         chat_view.pack(fill="both", expand=True)
@@ -167,8 +184,9 @@ class SchedulerApp:
         self.details_button.pack(side="right", padx=6)
         self.cancel_button.state(["disabled"])
         self.details_button.state(["disabled"])
-        plan_view, self.plan_table = self.table(planned, (("time", "计划时间", 155, False), ("chat", "目标聊天", 240, True),
-                                                        ("state", "状态", 84, False), ("prompt", "消息", 270, True)), 3)
+        plan_view, self.plan_table = self.table(planned, (("time", "计划时间", 155, False), ("project", "项目", 120, True),
+                                                        ("chat", "目标对话", 200, True), ("state", "状态", 84, False),
+                                                        ("prompt", "消息", 245, True)), 3)
         plan_view.pack(fill="both", expand=True)
         self.plan_table.bind("<<TreeviewSelect>>", self.on_job_selection)
         self.plan_table.bind("<Double-1>", self.open_details)
@@ -190,56 +208,67 @@ class SchedulerApp:
             receive(result, error)
         self.root.after(80, self.read_background_results)
 
-    def load_chats(self, more=False):
-        if self.search_button.instate(["disabled"]):
+    def load_chats(self):
+        if self.refresh_button.instate(["disabled"]):
             return
-        self.search_button.state(["disabled"])
-        self.more_button.state(["disabled"])
-        term = self.search_term if more else self.search.get().strip()
-        cursor = self.cursor if more else None
-        self.connection.set("正在读取 Codex 聊天…")
+        self.refresh_button.state(["disabled"])
+        self.connection.set("正在读取 Codex 项目和对话…")
 
         def loaded(result, error):
-            self.search_button.state(["!disabled"])
+            self.refresh_button.state(["!disabled"])
             if error:
-                self.connection.set("连接失败 · 点击搜索 / 刷新重试")
-                messagebox.showerror("无法读取 Codex 聊天", error, parent=self.root)
+                self.connection.set("连接失败 · 点击刷新重试")
+                messagebox.showerror("无法读取 Codex 项目和对话", error, parent=self.root)
                 return
-            rows, self.cursor = result
-            self.search_term = term
-            selected = self.chat_table.selection()
-            if not more:
-                self.chats.clear()
-                self.chat_table.delete(*self.chat_table.get_children())
-            for row in rows:
-                tid = row["id"]
-                if tid in self.chats:
-                    continue
-                self.chats[tid] = row
-                cwd = Path(row["cwd"]) if row.get("cwd") else None
-                self.chat_table.insert("", "end", iid=tid, values=(chat_title(row), (cwd.name or str(cwd)) if cwd else ""),
-                                       tags=("alternate",) if len(self.chats) % 2 == 0 else ())
-            if selected and selected[0] in self.chats:
-                self.chat_table.selection_set(selected[0])
-            self.on_chat_selection()
-            if self.cursor:
-                self.more_button.state(["!disabled"])
-            self.connection.set(f"已连接 Codex · 已载入 {len(self.chats)} 个聊天" if self.chats else "没有匹配的本地聊天")
+            selected = self.selected_project()
+            self.projects, self.chats = result
+            counts = Counter(["全部项目", PROJECTLESS, *self.projects.values()])
+            options = [name if counts[name] == 1 else f"{name} · {key[-8:]}" for key, name in self.projects.items()]
+            self.project_ids = [ALL_CHATS, None, *self.projects]
+            self.project_box.configure(values=("全部项目", PROJECTLESS, *options))
+            self.project_box.current(self.project_ids.index(selected) if selected in self.project_ids else 0)
+            self.filter_chats()
+            self.load_jobs(force=True)
+            self.connection.set(f"已连接 Codex · {len(self.chats)} 条本地对话" if self.chats else "暂无本地对话")
 
-        self.background(lambda: fetch_chats(self.data, term, cursor), loaded)
+        self.background(lambda: fetch_chat_catalog(self.data), loaded)
+
+    def selected_project(self):
+        index = self.project_box.current()
+        return self.project_ids[index] if index >= 0 else ALL_CHATS
+
+    def project_title(self, chat):
+        return self.projects.get(chat["project_id"], PROJECTLESS)
+
+    def filter_chats(self, more=False):
+        self.visible_count = self.visible_count + CHAT_PAGE_SIZE if more else CHAT_PAGE_SIZE
+        project = self.selected_project()
+        term = self.search.get().strip().casefold()
+        filtered = [row for row in self.chats.values()
+                    if (project is ALL_CHATS or row["project_id"] == project) and term in chat_title(row).casefold()]
+        selected = self.chat_table.selection()
+        self.chat_table.delete(*self.chat_table.get_children())
+        for index, row in enumerate(filtered[:self.visible_count]):
+            self.chat_table.insert("", "end", iid=row["id"], values=(chat_title(row), self.project_title(row)),
+                                   tags=("alternate",) if index % 2 else ())
+        if selected and self.chat_table.exists(selected[0]):
+            self.chat_table.selection_set(selected[0])
+        self.more_button.state(["!disabled" if len(filtered) > self.visible_count else "disabled"])
+        self.on_chat_selection()
 
     def on_chat_selection(self, _event=None):
         selection = self.chat_table.selection()
         chat = self.chats.get(selection[0]) if selection else None
-        self.target.set(chat_title(chat) if chat else "从左侧选择聊天")
+        self.target.set(f"{self.project_title(chat)} / {chat_title(chat)}" if chat else "从左侧选择项目和对话")
         self.target_path.set(f"{chat.get('cwd', '')}  ·  {chat['id'][-8:]}" if chat else "")
 
     def submit(self):
         try:
             selection = self.chat_table.selection()
             if not selection:
-                raise QueueError("请从左侧选择要接收消息的 Codex 聊天。")
+                raise QueueError("请从左侧选择要接收消息的 Codex 对话。")
             chat = self.chats[selection[0]]
+            project_name = self.project_title(chat)
             when = datetime.strptime(f"{self.day.get()} {self.hour.get()}:{self.minute.get()}", "%Y-%m-%d %H:%M")
             prompt = self.prompt.get("1.0", "end-1c")
             writable = self.writable.get()
@@ -263,11 +292,15 @@ class SchedulerApp:
             self.plan_table.selection_set(str(job_id))
             self.plan_table.see(str(job_id))
 
-        self.background(lambda: add_message(self.data, chat, when, prompt, writable), added)
+        self.background(lambda: add_message(self.data, chat, when, prompt, writable, project_name=project_name), added)
 
-    def load_jobs(self):
+    def job_project(self, job):
+        chat = self.chats.get(job["thread_id"])
+        return job["project_name"] or (self.project_title(chat) if chat else "未记录")
+
+    def load_jobs(self, force=False):
         rows = messages(self.data)
-        if rows == list(self.scheduled.values()):
+        if not force and rows == list(self.scheduled.values()):
             return
         selected = self.plan_table.selection()
         self.scheduled = {str(row["id"]): row for row in rows}
@@ -276,7 +309,7 @@ class SchedulerApp:
             when = datetime.fromtimestamp(row["send_at"]).strftime("%Y-%m-%d %H:%M")
             preview = " ".join(row["prompt"].split())[:120]
             status = "等待重试" if row["state"] == "queued" and row["detail"] else STATES.get(row["state"], row["state"])
-            self.plan_table.insert("", "end", iid=key, values=(when, row["title"], status, preview),
+            self.plan_table.insert("", "end", iid=key, values=(when, self.job_project(row), row["title"], status, preview),
                                    tags=("alternate",) if index % 2 else ())
         if selected and selected[0] in self.scheduled:
             self.plan_table.selection_set(selected[0])
@@ -323,7 +356,8 @@ class SchedulerApp:
         area.pack(fill="both", expand=True)
         when = datetime.fromtimestamp(job["send_at"]).strftime("%Y-%m-%d %H:%M")
         status = STATES.get(job["state"], job["state"])
-        area.insert("end", f"{job['title']}\n{when}  ·  {status}\n会话 ID {job['thread_id']}\n{job['detail']}\n\n消息\n{job['prompt']}")
+        target = f"{self.job_project(job)} / {job['title']}"
+        area.insert("end", f"{target}\n{when}  ·  {status}\n会话 ID {job['thread_id']}\n{job['detail']}\n\n消息\n{job['prompt']}")
         folder = result_dir(self.data, job["id"])
         report = folder / "answer.md"
         if report.is_file():
@@ -337,6 +371,8 @@ class SchedulerApp:
 
 
 def main():
+    if sys.argv[1:2] == [SCHEDULER_FLAG]:
+        return scheduler_main(sys.argv[2:])
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", type=Path, default=DEFAULT_DATA)
     args = parser.parse_args()
@@ -346,4 +382,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

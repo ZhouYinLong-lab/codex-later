@@ -21,6 +21,9 @@ from time import monotonic
 
 SCRIPT = Path(__file__).resolve()
 DEFAULT_DATA = SCRIPT.parent / "data"
+if getattr(sys, "frozen", False):
+    local_app_data = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+    DEFAULT_DATA = local_app_data / "Codex Later"
 DEFAULT_START = time(0, 30)
 DEFAULT_MINUTES = 300
 POWERSHELL = str(Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe")
@@ -118,11 +121,13 @@ def codex_environment():
 
 
 class CodexRequestError(QueueError):
-    pass
+    def __init__(self, method, error):
+        self.code = error.get("code")
+        super().__init__(f"{method}: {error.get('message', 'Request failed')}")
 
 
 @contextmanager
-def app_server(codex, cwd):
+def app_server(codex, cwd, *, experimental=False):
     """Open a short-lived connection to the local Codex App Server."""
     with subprocess.Popen(
         [str(codex), "app-server", "--listen", "stdio://"], cwd=cwd,
@@ -165,11 +170,14 @@ def app_server(codex, cwd):
                     raise QueueError("Codex App Server closed the connection.")
                 if response.get("id") == request_id:
                     if "error" in response:
-                        raise CodexRequestError(f"{method}: {response['error'].get('message', 'Request failed')}")
+                        raise CodexRequestError(method, response["error"])
                     return response["result"]
 
         try:
-            request("initialize", {"clientInfo": {"name": "codex_night_queue", "version": "2.0"}})
+            params = {"clientInfo": {"name": "codex_night_queue", "version": "2.0"}}
+            if experimental:
+                params["capabilities"] = {"experimentalApi": True}
+            request("initialize", params)
             request("initialized", notification=True)
             yield request
         except (queue.Empty, BrokenPipeError) as exc:

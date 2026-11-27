@@ -11,12 +11,14 @@ import sys
 from time import time
 from uuid import UUID
 
-from night_queue import (DEFAULT_DATA, QueueError, app_server, apply_schedule, connect,
+from chat_catalog import desktop_state, group_chats
+from night_queue import (DEFAULT_DATA, CodexRequestError, QueueError, app_server, apply_schedule, connect,
                          find_codex, limit_reached, quota_snapshot, require_chatgpt,
                          run_codex, runner_lock, schedule_action, schedule_config)
 
 
 SCRIPT = Path(__file__).resolve()
+SCHEDULER_FLAG = "--scheduler"
 GRACE_SECONDS = 3600
 RUN_MINUTES = 60
 CHAT_SOURCES = ("vscode", "cli", "appServer", "exec")
@@ -29,14 +31,26 @@ def message_db(data):
         id INTEGER PRIMARY KEY, thread_id TEXT NOT NULL, title TEXT NOT NULL,
         send_at INTEGER NOT NULL, prompt TEXT NOT NULL, sandbox TEXT NOT NULL,
         state TEXT NOT NULL DEFAULT 'queued', retry_at INTEGER NOT NULL DEFAULT 0,
-        detail TEXT NOT NULL DEFAULT '')""")
+        detail TEXT NOT NULL DEFAULT '', project_name TEXT NOT NULL DEFAULT '')""")
+    project_column = "SELECT 1 FROM pragma_table_info('scheduled_messages') WHERE name='project_name'"
+    if db.execute(project_column).fetchone() is None:
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute(project_column).fetchone() is None:
+                db.execute("ALTER TABLE scheduled_messages ADD COLUMN project_name TEXT NOT NULL DEFAULT ''")
     return db
 
 
 def scheduler(data, command):
     spec = schedule_config(command, data, "CodexScheduledMessages")
     if command == "install":
-        spec.update(schedule_action(SCRIPT, "--data", str(data), "run"))
+        worker_args = ["--data", str(data), "run"]
+        if getattr(sys, "frozen", False):
+            executable = Path(sys.executable)
+            spec.update(python=str(executable), working_directory=str(executable.parent),
+                        arguments=subprocess.list2cmdline([SCHEDULER_FLAG, *worker_args]))
+        else:
+            spec.update(schedule_action(SCRIPT, *worker_args))
         spec.update(timed=True, wake=False, minutes=RUN_MINUTES + 1)
     return apply_schedule(spec)
 
@@ -50,17 +64,36 @@ def supported(thread):
     return not thread.get("ephemeral") and thread.get("modelProvider") == "openai"
 
 
-def fetch_chats(data, search="", cursor=None):
+def paginated(request, method, params):
+    cursor = None
+    while True:
+        page = request(method, dict(params, cursor=cursor, limit=100))
+        yield from page["data"]
+        next_cursor = page.get("nextCursor")
+        if not next_cursor:
+            return
+        if next_cursor == cursor:
+            raise QueueError("Codex 返回了重复的分页位置。请刷新重试。")
+        cursor = next_cursor
+
+
+def fetch_chat_catalog(data):
     data.mkdir(parents=True, exist_ok=True)
-    with app_server(find_codex(), data) as request:
+    with app_server(find_codex(), data, experimental=True) as request:
         require_chatgpt(request)
-        result = request("thread/list", {"cursor": cursor, "limit": 60, "sortKey": "updated_at",
-                                         "currentAccountOnly": True, "modelProviders": ["openai"],
-                                         "sourceKinds": CHAT_SOURCES, "searchTerm": search or None})
-    return [thread for thread in result["data"] if supported(thread)], result.get("nextCursor")
+        try:
+            projects = list(paginated(request, "project/list", {}))
+        except CodexRequestError as exc:
+            if exc.code != -32601:
+                raise
+            projects = []
+        params = {"sortKey": "updated_at", "currentAccountOnly": True,
+                  "modelProviders": ["openai"], "sourceKinds": CHAT_SOURCES}
+        threads = [thread for thread in paginated(request, "thread/list", params) if supported(thread)]
+    return group_chats(threads, projects, desktop_state())
 
 
-def add_message(data, thread, send_at, prompt, writable):
+def add_message(data, thread, send_at, prompt, writable, *, project_name=""):
     thread_id = str(UUID(thread["id"]))
     if not prompt.strip():
         raise QueueError("请填写要发送的消息。")
@@ -69,8 +102,9 @@ def add_message(data, thread, send_at, prompt, writable):
     scheduler(data, "install")
     sandbox = "workspace-write" if writable else "read-only"
     with closing(message_db(data)) as db, db:
-        result = db.execute("INSERT INTO scheduled_messages(thread_id,title,send_at,prompt,sandbox) VALUES (?,?,?,?,?)",
-                            (thread_id, chat_title(thread), int(send_at.timestamp()), prompt, sandbox))
+        result = db.execute("INSERT INTO scheduled_messages(thread_id,title,send_at,prompt,sandbox,project_name) "
+                            "VALUES (?,?,?,?,?,?)",
+                            (thread_id, chat_title(thread), int(send_at.timestamp()), prompt, sandbox, project_name))
         return result.lastrowid
 
 
@@ -205,11 +239,11 @@ def dispatch_due(data):
         send_message(db, data, codex, job, detail)
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", type=Path, default=DEFAULT_DATA)
     parser.add_argument("command", choices=["run", "install", "schedule", "uninstall"])
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     data = args.data.resolve()
     if args.command == "run":
         data.mkdir(parents=True, exist_ok=True)
