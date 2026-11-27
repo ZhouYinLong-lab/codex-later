@@ -1,0 +1,233 @@
+"""Storage and Windows dispatcher for messages addressed to existing Codex chats."""
+
+import argparse
+from contextlib import closing, redirect_stderr, redirect_stdout
+from datetime import datetime, timedelta
+import json
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+from time import time
+from uuid import UUID
+
+from night_queue import (DEFAULT_DATA, QueueError, app_server, apply_schedule, connect,
+                         find_codex, limit_reached, quota_snapshot, require_chatgpt,
+                         run_codex, runner_lock, schedule_action, schedule_config)
+
+
+SCRIPT = Path(__file__).resolve()
+GRACE_SECONDS = 3600
+RUN_MINUTES = 60
+CHAT_SOURCES = ("vscode", "cli", "appServer", "exec")
+OPERATION_ERRORS = (QueueError, OSError, sqlite3.Error, subprocess.TimeoutExpired)
+
+
+def message_db(data):
+    db = connect(data)
+    db.execute("""CREATE TABLE IF NOT EXISTS scheduled_messages (
+        id INTEGER PRIMARY KEY, thread_id TEXT NOT NULL, title TEXT NOT NULL,
+        send_at INTEGER NOT NULL, prompt TEXT NOT NULL, sandbox TEXT NOT NULL,
+        state TEXT NOT NULL DEFAULT 'queued', retry_at INTEGER NOT NULL DEFAULT 0,
+        detail TEXT NOT NULL DEFAULT '')""")
+    return db
+
+
+def scheduler(data, command):
+    spec = schedule_config(command, data, "CodexScheduledMessages")
+    if command == "install":
+        spec.update(schedule_action(SCRIPT, "--data", str(data), "run"))
+        spec.update(timed=True, wake=False, minutes=RUN_MINUTES + 1)
+    return apply_schedule(spec)
+
+
+def chat_title(thread):
+    title = " ".join((thread.get("name") or thread.get("preview") or "").split())
+    return title[:180] or f"会话 {thread['id'][:8]}"
+
+
+def supported(thread):
+    return not thread.get("ephemeral") and thread.get("modelProvider") == "openai"
+
+
+def fetch_chats(data, search="", cursor=None):
+    data.mkdir(parents=True, exist_ok=True)
+    with app_server(find_codex(), data) as request:
+        require_chatgpt(request)
+        result = request("thread/list", {"cursor": cursor, "limit": 60, "sortKey": "updated_at",
+                                         "currentAccountOnly": True, "modelProviders": ["openai"],
+                                         "sourceKinds": CHAT_SOURCES, "searchTerm": search or None})
+    return [thread for thread in result["data"] if supported(thread)], result.get("nextCursor")
+
+
+def add_message(data, thread, send_at, prompt, writable):
+    thread_id = str(UUID(thread["id"]))
+    if not prompt.strip():
+        raise QueueError("请填写要发送的消息。")
+    if send_at.timestamp() <= time():
+        raise QueueError("请选择未来的发送时间。")
+    scheduler(data, "install")
+    sandbox = "workspace-write" if writable else "read-only"
+    with closing(message_db(data)) as db, db:
+        result = db.execute("INSERT INTO scheduled_messages(thread_id,title,send_at,prompt,sandbox) VALUES (?,?,?,?,?)",
+                            (thread_id, chat_title(thread), int(send_at.timestamp()), prompt, sandbox))
+        return result.lastrowid
+
+
+def messages(data):
+    with closing(message_db(data)) as db:
+        return db.execute("""SELECT * FROM scheduled_messages
+            ORDER BY CASE WHEN state IN ('queued','running') THEN 0 ELSE 1 END,
+            CASE WHEN state IN ('queued','running') THEN send_at ELSE -id END, id""").fetchall()
+
+
+def cancel_message(data, job_id):
+    with closing(message_db(data)) as db, db:
+        result = db.execute("UPDATE scheduled_messages SET state='cancelled', detail='' WHERE id=? AND state='queued'",
+                            (job_id,))
+        if not result.rowcount:
+            raise QueueError("此消息已开始处理或结束。")
+
+
+def result_dir(data, job_id):
+    return data / "messages" / f"{job_id:06d}"
+
+
+def prepare_target(request, thread_id):
+    found = request("thread/list", {"currentAccountOnly": True, "includedThreadIds": [thread_id],
+                                    "sourceKinds": CHAT_SOURCES, "modelProviders": ["openai"]})["data"]
+    thread = next((row for row in found if row["id"] == thread_id and supported(row)), None)
+    if thread is None:
+        return "failed", "聊天已归档、删除、不可用或属于另一个账号。"
+    if thread.get("status", {}).get("type") == "active":
+        return "defer", "聊天正在运行，稍后重试。"
+    latest = request("thread/turns/list", {"threadId": thread_id, "limit": 1, "sortDirection": "desc",
+                                          "itemsView": "notLoaded"})["data"]
+    if latest and latest[0].get("status") == "inProgress":
+        return "defer", "聊天正在运行，稍后重试。"
+    cwd = Path(thread["cwd"])
+    if not cwd.is_dir():
+        return "failed", "聊天的工作目录已移动或不可访问。"
+    return "ready", cwd
+
+
+def change_state(db, job_id, state, detail):
+    with db:
+        db.execute("UPDATE scheduled_messages SET state=?, detail=? WHERE id=?", (state, detail, job_id))
+    print(f"{datetime.now().isoformat(timespec='seconds')} | {job_id}: {state} | {detail}", flush=True)
+
+
+def defer(db, job_id, detail, seconds=60):
+    with db:
+        db.execute("UPDATE scheduled_messages SET retry_at=?, detail=? WHERE id=? AND state='queued'",
+                   (int(time()) + seconds, detail, job_id))
+
+
+def ran_in_chat(folder, thread_id):
+    with (folder / "events.jsonl").open(encoding="utf-8", errors="replace") as events:
+        for line in events:
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if event.get("type") == "thread.started":
+                return event.get("thread_id") == thread_id
+    return False
+
+
+def send_message(db, data, codex, job, cwd):
+    now = int(time())
+    with db:
+        claimed = db.execute("UPDATE scheduled_messages SET state='running', detail='' "
+                             "WHERE id=? AND state='queued' AND send_at>? AND send_at<=?",
+                             (job["id"], now - GRACE_SECONDS, now))
+    if not claimed.rowcount:
+        return
+    folder = result_dir(data, job["id"])
+    try:
+        state, detail = run_codex(codex, cwd, job["prompt"], job["sandbox"], folder,
+                                  datetime.now() + timedelta(minutes=RUN_MINUTES), thread_id=job["thread_id"])
+        if state == "done":
+            if ran_in_chat(folder, job["thread_id"]):
+                detail = "回复已保存。"
+            else:
+                state, detail = "interrupted", "日志未能确认目标聊天，请检查 Codex 中的消息记录。"
+    except KeyboardInterrupt:
+        change_state(db, job["id"], "interrupted", "发送过程已中断，请检查 Codex 中的消息记录。")
+        raise
+    except OSError as exc:
+        state, detail = "failed", str(exc)
+    change_state(db, job["id"], state, detail)
+
+
+def dispatch_due(data):
+    with closing(message_db(data)) as db, runner_lock(data) as locked:
+        if not locked:
+            return
+        now = int(time())
+        with db:
+            db.execute("UPDATE scheduled_messages SET state='interrupted', detail=? WHERE state='running'",
+                       ("上一次派发中断，请检查 Codex 中的消息记录。",))
+            db.execute("UPDATE scheduled_messages SET state='expired', detail=? WHERE state='queued' AND send_at<=?",
+                       ("已超过计划时间 1 小时。", now - GRACE_SECONDS))
+        due = db.execute("SELECT * FROM scheduled_messages WHERE state='queued' AND send_at<=? AND retry_at<=? "
+                         "ORDER BY send_at, id", (now, now)).fetchall()
+        if not due:
+            return
+
+        try:
+            codex = find_codex()
+            with app_server(codex, data) as request:
+                require_chatgpt(request)
+                windows, reached = quota_snapshot(request)
+                if limit_reached(windows, reached):
+                    for job in due:
+                        defer(db, job["id"], "Codex 额度用尽，等待恢复。", seconds=180)
+                    return
+                for job in due:
+                    state, detail = prepare_target(request, job["thread_id"])
+                    if state == "ready":
+                        break
+                    if state == "defer":
+                        defer(db, job["id"], detail)
+                    else:
+                        with db:
+                            db.execute("UPDATE scheduled_messages SET state=?, detail=? WHERE id=? AND state='queued'",
+                                       (state, detail, job["id"]))
+                else:
+                    return
+        except OPERATION_ERRORS as exc:
+            for job in due:
+                defer(db, job["id"], f"暂时无法访问 Codex：{exc}")
+            print(f"{datetime.now().isoformat(timespec='seconds')} | {exc}", file=sys.stderr)
+            return
+
+        send_message(db, data, codex, job, detail)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data", type=Path, default=DEFAULT_DATA)
+    parser.add_argument("command", choices=["run", "install", "schedule", "uninstall"])
+    args = parser.parse_args()
+    data = args.data.resolve()
+    if args.command == "run":
+        data.mkdir(parents=True, exist_ok=True)
+        with (data / "messages.log").open("a", encoding="utf-8", buffering=1) as log:
+            with redirect_stdout(log), redirect_stderr(log):
+                try:
+                    dispatch_due(data)
+                except OPERATION_ERRORS as exc:
+                    print(f"{datetime.now().isoformat(timespec='seconds')} | {exc}")
+                    return 1
+    else:
+        try:
+            print(scheduler(data, args.command))
+        except OPERATION_ERRORS as exc:
+            print(exc, file=sys.stderr)
+            return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
