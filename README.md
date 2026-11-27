@@ -2,6 +2,8 @@
 
 Windows 桌面工具。先选 Codex 项目和对话，再填写发送时间与消息。到点后，工具用当前 ChatGPT 账号在同一个会话继续，保留聊天上下文。可以同时安排多条消息，派发时依次处理。
 
+[下载 Windows EXE](https://github.com/ZhouYinLong-lab/codex-later/releases/latest) · [查看 Issues](https://github.com/ZhouYinLong-lab/codex-later/issues) · [提交反馈](https://github.com/ZhouYinLong-lab/codex-later/issues/new/choose)
+
 ## 启动
 
 需要 Windows 和本机 Codex。支持 Microsoft Store 版 Codex，或 PATH 中较新版本的 `codex.exe`。先用 ChatGPT 账号登录 Codex。
@@ -58,9 +60,13 @@ python .\night_queue.py uninstall
 
 `run --now` 立即派发至多一个命令行任务，使用实际额度。`add --prompt-file` 可读取 UTF-8 文件，`--write` 可允许工作区写入。用 `show <id>` 查看详情，`retry <id>` 将失败或中断的任务重新入队。
 
-## 源码与数据
+## 实现原理
 
-项目使用 MIT 许可。运行时使用 Python 标准库、Windows 任务计划程序和本机 Codex。`launcher.pyw` 是界面，`chat_catalog.py` 整理项目归属，`scheduled_messages.py` 管理发送计划，`night_queue.py` 提供 Codex、额度和 Windows 调度逻辑。
+1. **加载项目、聊天和模型。** Tkinter 界面在后台通过 `codex app-server --listen stdio://` 发起 JSON-RPC 请求。`thread/list` 按当前账号筛选本地会话，`project/list` 和桌面端本地项目记录用于整理归属。`model/list` 提供模型及各模型支持的思考等级。 [Codex App Server](https://learn.chatgpt.com/docs/app-server)
+2. **保存发送计划。** SQLite 记录会话 ID、发送时间、消息、模型和思考等级。首次保存时，Windows 任务计划程序注册一个每分钟检查队列的后台任务。EXE 使用 `--scheduler` 进入后台模式。
+3. **到点在原聊天续聊。** 后台检查额度、目标会话和模型设置，再将消息通过标准输入传给 `codex exec resume`。如计划指定了模型和思考等级，会分别传入 `--model` 和 `model_reasoning_effort`。结果和 CLI 日志写入该计划的本地目录。 [Codex 非交互模式](https://learn.chatgpt.com/docs/non-interactive-mode)
+
+`launcher.pyw` 是界面入口。`chat_catalog.py` 整理项目归属，`scheduled_messages.py` 管理发送计划，`night_queue.py` 封装 Codex 和 Windows 调度。项目使用 [MIT 许可](LICENSE)。
 
 Windows 上运行 `python -m unittest -v` 可测试队列逻辑。测试使用本地模拟数据。
 
@@ -74,3 +80,12 @@ python -m PyInstaller --onefile --windowed --name 'Codex Later' --icon 'assets/c
 ```
 
 生成文件位于 `dist\Codex Later.exe`。同一个 ICO 会嵌入 EXE 资源，并用于程序窗口。 [PyInstaller 构建选项](https://pyinstaller.org/en/stable/usage.html)
+
+## 报告问题和提出建议
+
+界面顶部的「GitHub 仓库」打开项目主页，「反馈问题」打开 GitHub 的模板选择页。也可以直接从浏览器提交。 [新建 Issue](https://github.com/ZhouYinLong-lab/codex-later/issues/new/choose)
+
+- **问题反馈**请写明版本、Windows 版本、复现步骤、预期结果和实际结果。可以从「发送详情」打开日志目录，选取能说明问题的片段。
+- **功能建议**请描述使用场景、目前需要哪些操作，以及期望的结果。
+
+Issue 是公开的。贴日志或截图前，请去除账号凭据、私人对话、项目名和本机路径等敏感信息。

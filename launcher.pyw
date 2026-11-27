@@ -10,6 +10,7 @@ import sys
 import threading
 import tkinter as tk
 from tkinter import messagebox, ttk
+import webbrowser
 
 from night_queue import DEFAULT_DATA, DEFAULT_START, QueueError
 from scheduled_messages import (OPERATION_ERRORS, SCHEDULER_FLAG, add_message, cancel_message, chat_title,
@@ -20,6 +21,7 @@ from scheduled_messages import (OPERATION_ERRORS, SCHEDULER_FLAG, add_message, c
 BG = "#eff3f2"
 APP_ICON = Path(__file__).resolve().parent / "assets" / "codex-later.ico"
 APP_MARK = APP_ICON.with_name("codex-later-mark.png")
+REPOSITORY_URL = "https://github.com/ZhouYinLong-lab/codex-later"
 WHITE = "#ffffff"
 INK = "#172e2b"
 MUTED = "#506561"
@@ -157,8 +159,12 @@ class SchedulerApp:
             self.header_mark = tk.PhotoImage(master=self.root, file=str(APP_MARK))
             ttk.Label(header, image=self.header_mark).pack(side="left", padx=(0, 10))
         ttk.Label(header, text="Codex Later", style="Brand.TLabel").pack(side="left")
+        feedback = ttk.Button(header, text="反馈问题", command=lambda: self.open_github("/issues/new/choose"))
+        feedback.pack(side="right")
+        repository = ttk.Button(header, text="GitHub 仓库", command=self.open_github)
+        repository.pack(side="right", padx=(0, 6))
         self.refresh_button = ttk.Button(header, text="刷新 Codex", command=self.load_chats)
-        self.refresh_button.pack(side="right")
+        self.refresh_button.pack(side="right", padx=(0, 12))
         ttk.Label(header, textvariable=self.connection, style="Muted.TLabel").pack(side="right", padx=(6, 14))
         self.connection_dot = tk.Canvas(header, width=9, height=9, background=WHITE, highlightthickness=0)
         self.connection_dot.pack(side="right")
@@ -275,6 +281,15 @@ class SchedulerApp:
         self.plan_table.tag_configure("attention", background="#fbf1ed")
         self.plan_table.bind("<<TreeviewSelect>>", self.on_job_selection)
         self.plan_table.bind("<Double-1>", self.open_details)
+
+    def open_github(self, path=""):
+        url = REPOSITORY_URL + path
+        try:
+            if webbrowser.open(url, new=2):
+                return
+        except (OSError, webbrowser.Error):
+            pass
+        messagebox.showinfo("打开 GitHub", f"在浏览器中打开以下地址。\n\n{url}", parent=self.root)
 
     def background(self, action, receive):
         def run():
