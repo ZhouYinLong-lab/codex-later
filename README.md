@@ -14,7 +14,7 @@ Windows 桌面工具。先选 Codex 项目和对话，再填写发送时间与�
 python .\launcher.pyw
 ```
 
-1. 在左侧选择项目和对话。可以选择「全部项目」或「无项目」，也可以在选定项目内搜索对话标题。选中后，右侧显示「项目 / 对话」、工作目录和会话 ID 末尾，便于区分重名对话。
+1. 在左侧选择项目和对话。可以选择「全部项目」或「无项目」，也可以输入标题实时筛选。选中后，右侧显示「项目 / 对话」、工作目录和会话 ID 末尾，便于区分重名对话。
 2. 填写日期和 24 小时制时间（本机时区），选择模型和思考等级，再输入消息。时间默认填入下一次 **00:30**。需要让 Codex 修改项目文件时，勾选「允许修改项目文件」。
 3. 点击「加入发送计划」。可以关闭此工具。下方列表会显示项目、对话、模型、思考等级和发送状态，双击可查看完整消息、答复和日志目录。尚未开始的消息可以取消。
 
@@ -70,7 +70,7 @@ Windows 上运行 `python -m unittest -v` 可测试队列逻辑。测试使用�
 
 ```powershell
 python -m pip install pyinstaller
-python -m PyInstaller --onefile --windowed --name 'Codex Later' --icon 'assets/codex-later.ico' --add-data 'assets/codex-later.ico:assets' launcher.pyw
+python -m PyInstaller --onefile --windowed --name 'Codex Later' --icon 'assets/codex-later.ico' --add-data 'assets:assets' launcher.pyw
 ```
 
 生成文件位于 `dist\Codex Later.exe`。同一个 ICO 会嵌入 EXE 资源，并用于程序窗口。 [PyInstaller 构建选项](https://pyinstaller.org/en/stable/usage.html)
