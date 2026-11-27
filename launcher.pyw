@@ -13,7 +13,7 @@ from tkinter import messagebox, ttk
 
 from night_queue import DEFAULT_DATA, DEFAULT_START, QueueError
 from scheduled_messages import (OPERATION_ERRORS, SCHEDULER_FLAG, add_message, cancel_message, chat_title,
-                                fetch_chat_catalog, main as scheduler_main, messages, result_dir)
+                                fetch_chat_catalog, fetch_models, main as scheduler_main, messages, result_dir)
 
 
 BG = "#eff2f6"
@@ -26,6 +26,7 @@ FONT = ("Microsoft YaHei UI", 10)
 CHAT_PAGE_SIZE = 60
 ALL_CHATS = object()
 PROJECTLESS = "无项目"
+DEFAULT_MODEL = "Codex 默认"
 GUI_ERRORS = OPERATION_ERRORS + (ValueError,)
 STATES = {"queued": "待发送", "running": "运行中", "done": "已完成", "cancelled": "已取消",
           "interrupted": "待确认", "expired": "已过期", "failed": "失败"}
@@ -45,6 +46,9 @@ class SchedulerApp:
         self.chats = {}
         self.projects = {}
         self.project_ids = [ALL_CHATS]
+        self.models = {}
+        self.model_ids = [""]
+        self.loading_models = False
         self.visible_count = CHAT_PAGE_SIZE
         self.scheduled = {}
         self.results = queue.Queue()
@@ -52,6 +56,7 @@ class SchedulerApp:
         self.connection = tk.StringVar(value="正在读取 Codex 聊天…")
         self.target = tk.StringVar(value="从左侧选择项目和对话")
         self.target_path = tk.StringVar()
+        self.model_status = tk.StringVar()
         self.notice = tk.StringVar(value="发送前检查额度。因离线、繁忙或额度不足而错过时，最多补发 1 小时。")
         day, hour, minute = date_fields(datetime.now())
         self.day = tk.StringVar(value=day)
@@ -160,6 +165,13 @@ class SchedulerApp:
         ttk.Spinbox(time_bar, from_=0, to=23, format="%02.0f", width=3, textvariable=self.hour, wrap=True).pack(side="left")
         ttk.Label(time_bar, text=":").pack(side="left", padx=4)
         ttk.Spinbox(time_bar, from_=0, to=59, format="%02.0f", width=3, textvariable=self.minute, wrap=True).pack(side="left")
+        model_bar = ttk.Frame(compose, style="Card.TFrame")
+        model_bar.pack(fill="x", pady=(0, 8))
+        ttk.Label(model_bar, text="模型", style="Muted.TLabel").pack(side="left", padx=(0, 7))
+        ttk.Label(model_bar, textvariable=self.model_status, style="Muted.TLabel").pack(side="right", padx=(8, 0))
+        self.model_box = ttk.Combobox(model_bar, state="readonly", values=(DEFAULT_MODEL,))
+        self.model_box.pack(side="left", fill="x", expand=True)
+        self.model_box.current(0)
         ttk.Label(compose, text="消息内容", style="Muted.TLabel").pack(anchor="w", pady=(0, 4))
         self.prompt = tk.Text(compose, height=3, width=40, wrap="word", undo=True, padx=10, pady=8,
                               borderwidth=0, highlightthickness=1, highlightbackground="#b9c8db",
@@ -185,7 +197,8 @@ class SchedulerApp:
         self.cancel_button.state(["disabled"])
         self.details_button.state(["disabled"])
         plan_view, self.plan_table = self.table(planned, (("time", "计划时间", 155, False), ("project", "项目", 120, True),
-                                                        ("chat", "目标对话", 200, True), ("state", "状态", 84, False),
+                                                        ("chat", "目标对话", 190, True), ("model", "模型", 115, True),
+                                                        ("state", "状态", 84, False),
                                                         ("prompt", "消息", 245, True)), 3)
         plan_view.pack(fill="both", expand=True)
         self.plan_table.bind("<<TreeviewSelect>>", self.on_job_selection)
@@ -213,6 +226,7 @@ class SchedulerApp:
             return
         self.refresh_button.state(["disabled"])
         self.connection.set("正在读取 Codex 项目和对话…")
+        self.load_models()
 
         def loaded(result, error):
             self.refresh_button.state(["!disabled"])
@@ -232,6 +246,40 @@ class SchedulerApp:
             self.connection.set(f"已连接 Codex · {len(self.chats)} 条本地对话" if self.chats else "暂无本地对话")
 
         self.background(lambda: fetch_chat_catalog(self.data), loaded)
+
+    def load_models(self):
+        if self.loading_models:
+            return
+        self.loading_models = True
+        self.model_status.set("正在读取模型…")
+
+        def loaded(models, error):
+            self.loading_models = False
+            if error:
+                self.model_status.set("读取失败，点击刷新重试")
+                return
+            selected = self.selected_model()
+            self.models = models
+            counts = Counter([DEFAULT_MODEL, *models.values()])
+            options = [DEFAULT_MODEL]
+            options.extend(name if counts[name] == 1 else f"{name} · {key}" for key, name in models.items())
+            self.model_ids = ["", *models]
+            if selected and selected not in models:
+                self.model_ids.append(selected)
+                options.append(f"{selected}（当前不可用）")
+            self.model_box.configure(values=options)
+            self.model_box.current(self.model_ids.index(selected))
+            self.model_status.set("" if models else "当前账号没有其他可选模型")
+            self.load_jobs(force=True)
+
+        self.background(lambda: fetch_models(self.data), loaded)
+
+    def selected_model(self):
+        index = self.model_box.current()
+        return self.model_ids[index] if index >= 0 else ""
+
+    def model_title(self, model):
+        return self.models.get(model, model or DEFAULT_MODEL)
 
     def selected_project(self):
         index = self.project_box.current()
@@ -269,6 +317,9 @@ class SchedulerApp:
                 raise QueueError("请从左侧选择要接收消息的 Codex 对话。")
             chat = self.chats[selection[0]]
             project_name = self.project_title(chat)
+            model = self.selected_model()
+            if model and model not in self.models:
+                raise QueueError("选中的模型当前不可用，请重新选择。")
             when = datetime.strptime(f"{self.day.get()} {self.hour.get()}:{self.minute.get()}", "%Y-%m-%d %H:%M")
             prompt = self.prompt.get("1.0", "end-1c")
             writable = self.writable.get()
@@ -292,7 +343,8 @@ class SchedulerApp:
             self.plan_table.selection_set(str(job_id))
             self.plan_table.see(str(job_id))
 
-        self.background(lambda: add_message(self.data, chat, when, prompt, writable, project_name=project_name), added)
+        self.background(lambda: add_message(self.data, chat, when, prompt, writable,
+                                            project_name=project_name, model=model), added)
 
     def job_project(self, job):
         chat = self.chats.get(job["thread_id"])
@@ -309,7 +361,8 @@ class SchedulerApp:
             when = datetime.fromtimestamp(row["send_at"]).strftime("%Y-%m-%d %H:%M")
             preview = " ".join(row["prompt"].split())[:120]
             status = "等待重试" if row["state"] == "queued" and row["detail"] else STATES.get(row["state"], row["state"])
-            self.plan_table.insert("", "end", iid=key, values=(when, self.job_project(row), row["title"], status, preview),
+            self.plan_table.insert("", "end", iid=key,
+                                   values=(when, self.job_project(row), row["title"], self.model_title(row["model"]), status, preview),
                                    tags=("alternate",) if index % 2 else ())
         if selected and selected[0] in self.scheduled:
             self.plan_table.selection_set(selected[0])
@@ -357,7 +410,9 @@ class SchedulerApp:
         when = datetime.fromtimestamp(job["send_at"]).strftime("%Y-%m-%d %H:%M")
         status = STATES.get(job["state"], job["state"])
         target = f"{self.job_project(job)} / {job['title']}"
-        area.insert("end", f"{target}\n{when}  ·  {status}\n会话 ID {job['thread_id']}\n{job['detail']}\n\n消息\n{job['prompt']}")
+        model = self.model_title(job["model"])
+        area.insert("end", f"{target}\n{when}  ·  {status}\n模型 {model}\n会话 ID {job['thread_id']}\n"
+                           f"{job['detail']}\n\n消息\n{job['prompt']}")
         folder = result_dir(self.data, job["id"])
         report = folder / "answer.md"
         if report.is_file():

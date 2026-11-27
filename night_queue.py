@@ -247,7 +247,7 @@ def stop_process_tree(process):
     process.wait()
 
 
-def run_codex(codex, cwd, prompt_text, sandbox, folder, end, thread_id=None):
+def run_codex(codex, cwd, prompt_text, sandbox, folder, end, thread_id=None, *, model=""):
     folder.mkdir(parents=True, exist_ok=False)
     report = folder / "answer.md"
     args = [str(codex), "exec", "--sandbox", sandbox,
@@ -256,7 +256,11 @@ def run_codex(codex, cwd, prompt_text, sandbox, folder, end, thread_id=None):
             "--color", "never", "--json",
             "--skip-git-repo-check", "--output-last-message", str(report)]
     if thread_id is not None:
-        args.extend(["resume", "--all", thread_id])
+        args.extend(["resume", "--all"])
+    if model:
+        args.append(f"--model={model}")
+    if thread_id is not None:
+        args.append(thread_id)
     args.append("-")
     with (folder / "events.jsonl").open("wb") as out, (folder / "stderr.log").open("wb") as err:
         with tempfile.TemporaryFile() as prompt:

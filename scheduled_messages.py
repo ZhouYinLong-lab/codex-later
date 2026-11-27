@@ -31,13 +31,14 @@ def message_db(data):
         id INTEGER PRIMARY KEY, thread_id TEXT NOT NULL, title TEXT NOT NULL,
         send_at INTEGER NOT NULL, prompt TEXT NOT NULL, sandbox TEXT NOT NULL,
         state TEXT NOT NULL DEFAULT 'queued', retry_at INTEGER NOT NULL DEFAULT 0,
-        detail TEXT NOT NULL DEFAULT '', project_name TEXT NOT NULL DEFAULT '')""")
-    project_column = "SELECT 1 FROM pragma_table_info('scheduled_messages') WHERE name='project_name'"
-    if db.execute(project_column).fetchone() is None:
+        detail TEXT NOT NULL DEFAULT '', project_name TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '')""")
+    added_columns = {"project_name", "model"}
+    column_query = "SELECT name FROM pragma_table_info('scheduled_messages')"
+    if added_columns - {row[0] for row in db.execute(column_query)}:
         with db:
             db.execute("BEGIN IMMEDIATE")
-            if db.execute(project_column).fetchone() is None:
-                db.execute("ALTER TABLE scheduled_messages ADD COLUMN project_name TEXT NOT NULL DEFAULT ''")
+            for column in sorted(added_columns - {row[0] for row in db.execute(column_query)}):
+                db.execute(f"ALTER TABLE scheduled_messages ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
     return db
 
 
@@ -93,7 +94,20 @@ def fetch_chat_catalog(data):
     return group_chats(threads, projects, desktop_state())
 
 
-def add_message(data, thread, send_at, prompt, writable, *, project_name=""):
+def model_choices(request):
+    params = {"includeHidden": False, "modelProvider": "openai"}
+    return {row["model"]: row.get("displayName") or row["model"]
+            for row in paginated(request, "model/list", params) if row.get("model") and not row.get("hidden")}
+
+
+def fetch_models(data):
+    data.mkdir(parents=True, exist_ok=True)
+    with app_server(find_codex(), data) as request:
+        require_chatgpt(request)
+        return model_choices(request)
+
+
+def add_message(data, thread, send_at, prompt, writable, *, project_name="", model=""):
     thread_id = str(UUID(thread["id"]))
     if not prompt.strip():
         raise QueueError("请填写要发送的消息。")
@@ -102,9 +116,9 @@ def add_message(data, thread, send_at, prompt, writable, *, project_name=""):
     scheduler(data, "install")
     sandbox = "workspace-write" if writable else "read-only"
     with closing(message_db(data)) as db, db:
-        result = db.execute("INSERT INTO scheduled_messages(thread_id,title,send_at,prompt,sandbox,project_name) "
-                            "VALUES (?,?,?,?,?,?)",
-                            (thread_id, chat_title(thread), int(send_at.timestamp()), prompt, sandbox, project_name))
+        result = db.execute("INSERT INTO scheduled_messages(thread_id,title,send_at,prompt,sandbox,project_name,model) "
+                            "VALUES (?,?,?,?,?,?,?)",
+                            (thread_id, chat_title(thread), int(send_at.timestamp()), prompt, sandbox, project_name, model))
         return result.lastrowid
 
 
@@ -180,7 +194,8 @@ def send_message(db, data, codex, job, cwd):
     folder = result_dir(data, job["id"])
     try:
         state, detail = run_codex(codex, cwd, job["prompt"], job["sandbox"], folder,
-                                  datetime.now() + timedelta(minutes=RUN_MINUTES), thread_id=job["thread_id"])
+                                  datetime.now() + timedelta(minutes=RUN_MINUTES),
+                                  thread_id=job["thread_id"], model=job["model"])
         if state == "done":
             if ran_in_chat(folder, job["thread_id"]):
                 detail = "回复已保存。"
@@ -218,8 +233,21 @@ def dispatch_due(data):
                     for job in due:
                         defer(db, job["id"], "Codex 额度用尽，等待恢复。", seconds=180)
                     return
+                models = None
+                model_error = None
                 for job in due:
                     state, detail = prepare_target(request, job["thread_id"])
+                    if state == "ready" and job["model"]:
+                        if models is None:
+                            try:
+                                models = model_choices(request)
+                            except CodexRequestError as exc:
+                                models = {}
+                                model_error = f"暂时无法读取模型列表：{exc}"
+                        if model_error:
+                            state, detail = "defer", model_error
+                        elif job["model"] not in models:
+                            state, detail = "failed", f"当前账号的模型列表里没有 {job['model']}。请重新选择模型。"
                     if state == "ready":
                         break
                     if state == "defer":

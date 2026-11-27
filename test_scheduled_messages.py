@@ -19,11 +19,11 @@ class DispatchTest(unittest.TestCase):
         self.data = Path(folder.name)
         self.now = int(time())
 
-    def enqueue(self, when, state="queued"):
+    def enqueue(self, when, state="queued", model=""):
         thread = str(uuid4())
         with closing(scheduler.message_db(self.data)) as db, db:
-            row = db.execute("INSERT INTO scheduled_messages(thread_id,title,send_at,prompt,sandbox,state) "
-                             "VALUES (?,?,?,?,?,?)", (thread, "测试聊天", when, "测试消息", "read-only", state))
+            row = db.execute("INSERT INTO scheduled_messages(thread_id,title,send_at,prompt,sandbox,state,model) "
+                             "VALUES (?,?,?,?,?,?,?)", (thread, "测试聊天", when, "测试消息", "read-only", state, model))
             return row.lastrowid, thread
 
     def state(self, job_id):
@@ -57,10 +57,11 @@ class DispatchTest(unittest.TestCase):
         busy, _ = self.enqueue(self.now - 10)
         ready, target = self.enqueue(self.now - 5)
 
-        def echo(codex, cwd, prompt, sandbox, folder, end, thread_id):
+        def echo(codex, cwd, prompt, sandbox, folder, end, thread_id, model):
             self.assertEqual(thread_id, target)
             self.assertEqual(prompt, "测试消息")
             self.assertEqual(sandbox, "read-only")
+            self.assertEqual(model, "")
             folder.mkdir(parents=True)
             event = {"type": "thread.started", "thread_id": thread_id}
             (folder / "events.jsonl").write_text(json.dumps(event) + "\n", encoding="utf-8")
@@ -73,6 +74,23 @@ class DispatchTest(unittest.TestCase):
               patch.object(scheduler, "run_codex", side_effect=echo)):
             scheduler.dispatch_due(self.data)
         self.assertEqual(self.state(busy), "queued")
+        self.assertEqual(self.state(ready), "done")
+
+    def test_explicit_model_is_used_and_removed_model_cannot_dispatch(self):
+        removed, _ = self.enqueue(self.now - 10, model="retired-model")
+        ready, target = self.enqueue(self.now - 5, model="test-model")
+        with (patch.object(scheduler, "find_codex"), patch.object(scheduler, "app_server"),
+              patch.object(scheduler, "require_chatgpt"),
+              patch.object(scheduler, "quota_snapshot", return_value=([{"usedPercent": 50}], None)),
+              patch.object(scheduler, "prepare_target", return_value=("ready", self.data)),
+              patch.object(scheduler, "model_choices", return_value={"test-model": "Test"}) as catalog,
+              patch.object(scheduler, "ran_in_chat", return_value=True),
+              patch.object(scheduler, "run_codex", return_value=("done", "")) as run):
+            scheduler.dispatch_due(self.data)
+            catalog.assert_called_once()
+            run.assert_called_once()
+            self.assertEqual(run.call_args.kwargs, {"thread_id": target, "model": "test-model"})
+        self.assertEqual(self.state(removed), "failed")
         self.assertEqual(self.state(ready), "done")
 
     def test_target_mismatch_cannot_be_marked_done(self):
