@@ -51,12 +51,13 @@ class ProjectsTest(unittest.TestCase):
             thread = {"id": str(uuid4()), "name": "new plan"}
             with patch("scheduled_messages.scheduler"):
                 add_message(data, thread, datetime.now() + timedelta(hours=1),
-                            "new prompt", False, project_name="My project", model="test-model")
+                            "new prompt", False, project_name="My project", model="test-model", reasoning_effort="high")
             old, new = messages(data)
             self.assertEqual((old["state"], old["thread_id"], old["project_name"]), ("queued", "old-thread", ""))
             self.assertEqual(old["model"], "")
-            self.assertEqual((new["thread_id"], new["project_name"], new["model"]),
-                             (thread["id"], "My project", "test-model"))
+            self.assertEqual(old["reasoning_effort"], "")
+            self.assertEqual((new["thread_id"], new["project_name"], new["model"], new["reasoning_effort"]),
+                             (thread["id"], "My project", "test-model", "high"))
 
 
 if __name__ == "__main__":

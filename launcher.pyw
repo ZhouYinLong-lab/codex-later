@@ -13,7 +13,8 @@ from tkinter import messagebox, ttk
 
 from night_queue import DEFAULT_DATA, DEFAULT_START, QueueError
 from scheduled_messages import (OPERATION_ERRORS, SCHEDULER_FLAG, add_message, cancel_message, chat_title,
-                                fetch_chat_catalog, fetch_models, main as scheduler_main, messages, result_dir)
+                                fetch_chat_catalog, fetch_models, main as scheduler_main, messages,
+                                reasoning_options, result_dir)
 
 
 BG = "#eff2f6"
@@ -27,6 +28,7 @@ CHAT_PAGE_SIZE = 60
 ALL_CHATS = object()
 PROJECTLESS = "无项目"
 DEFAULT_MODEL = "Codex 默认"
+EFFORT_LABELS = {"none": "关闭", "minimal": "极低", "low": "低", "medium": "中", "high": "高", "xhigh": "很高"}
 GUI_ERRORS = OPERATION_ERRORS + (ValueError,)
 STATES = {"queued": "待发送", "running": "运行中", "done": "已完成", "cancelled": "已取消",
           "interrupted": "待确认", "expired": "已过期", "failed": "失败"}
@@ -39,6 +41,10 @@ def date_fields(now):
     return planned.strftime("%Y-%m-%d"), planned.strftime("%H"), planned.strftime("%M")
 
 
+def effort_title(effort):
+    return EFFORT_LABELS.get(effort, effort or "默认")
+
+
 class SchedulerApp:
     def __init__(self, root, data):
         self.root = root
@@ -48,6 +54,7 @@ class SchedulerApp:
         self.project_ids = [ALL_CHATS]
         self.models = {}
         self.model_ids = [""]
+        self.effort_ids = [""]
         self.loading_models = False
         self.visible_count = CHAT_PAGE_SIZE
         self.scheduled = {}
@@ -167,11 +174,18 @@ class SchedulerApp:
         ttk.Spinbox(time_bar, from_=0, to=59, format="%02.0f", width=3, textvariable=self.minute, wrap=True).pack(side="left")
         model_bar = ttk.Frame(compose, style="Card.TFrame")
         model_bar.pack(fill="x", pady=(0, 8))
-        ttk.Label(model_bar, text="模型", style="Muted.TLabel").pack(side="left", padx=(0, 7))
-        ttk.Label(model_bar, textvariable=self.model_status, style="Muted.TLabel").pack(side="right", padx=(8, 0))
-        self.model_box = ttk.Combobox(model_bar, state="readonly", values=(DEFAULT_MODEL,))
-        self.model_box.pack(side="left", fill="x", expand=True)
+        model_bar.columnconfigure(1, weight=2)
+        model_bar.columnconfigure(3, weight=1)
+        ttk.Label(model_bar, text="模型", style="Muted.TLabel").grid(row=0, column=0, padx=(0, 7))
+        self.model_box = ttk.Combobox(model_bar, state="readonly", values=(DEFAULT_MODEL,), width=13)
+        self.model_box.grid(row=0, column=1, sticky="ew")
         self.model_box.current(0)
+        self.model_box.bind("<<ComboboxSelected>>", lambda _: self.update_efforts())
+        ttk.Label(model_bar, text="思考等级", style="Muted.TLabel").grid(row=0, column=2, padx=(12, 7))
+        self.effort_box = ttk.Combobox(model_bar, state="readonly", values=(effort_title(""),), width=9)
+        self.effort_box.grid(row=0, column=3, sticky="ew")
+        self.effort_box.current(0)
+        ttk.Label(model_bar, textvariable=self.model_status, style="Muted.TLabel").grid(row=0, column=4, padx=(8, 0))
         ttk.Label(compose, text="消息内容", style="Muted.TLabel").pack(anchor="w", pady=(0, 4))
         self.prompt = tk.Text(compose, height=3, width=40, wrap="word", undo=True, padx=10, pady=8,
                               borderwidth=0, highlightthickness=1, highlightbackground="#b9c8db",
@@ -196,10 +210,10 @@ class SchedulerApp:
         self.details_button.pack(side="right", padx=6)
         self.cancel_button.state(["disabled"])
         self.details_button.state(["disabled"])
-        plan_view, self.plan_table = self.table(planned, (("time", "计划时间", 155, False), ("project", "项目", 120, True),
-                                                        ("chat", "目标对话", 190, True), ("model", "模型", 115, True),
-                                                        ("state", "状态", 84, False),
-                                                        ("prompt", "消息", 245, True)), 3)
+        plan_view, self.plan_table = self.table(planned, (("time", "计划时间", 155, False), ("project", "项目", 100, True),
+                                                        ("chat", "目标对话", 165, True), ("model", "模型", 110, True),
+                                                        ("effort", "思考等级", 90, False), ("state", "状态", 84, False),
+                                                        ("prompt", "消息", 190, True)), 3)
         plan_view.pack(fill="both", expand=True)
         self.plan_table.bind("<<TreeviewSelect>>", self.on_job_selection)
         self.plan_table.bind("<Double-1>", self.open_details)
@@ -256,20 +270,22 @@ class SchedulerApp:
         def loaded(models, error):
             self.loading_models = False
             if error:
-                self.model_status.set("读取失败，点击刷新重试")
+                self.model_status.set("读取失败")
                 return
             selected = self.selected_model()
             self.models = models
-            counts = Counter([DEFAULT_MODEL, *models.values()])
+            counts = Counter([DEFAULT_MODEL, *(choice.name for choice in models.values())])
             options = [DEFAULT_MODEL]
-            options.extend(name if counts[name] == 1 else f"{name} · {key}" for key, name in models.items())
+            options.extend(choice.name if counts[choice.name] == 1 else f"{choice.name} · {key}"
+                           for key, choice in models.items())
             self.model_ids = ["", *models]
             if selected and selected not in models:
                 self.model_ids.append(selected)
                 options.append(f"{selected}（当前不可用）")
             self.model_box.configure(values=options)
             self.model_box.current(self.model_ids.index(selected))
-            self.model_status.set("" if models else "当前账号没有其他可选模型")
+            self.update_efforts(keep_unavailable=True)
+            self.model_status.set("" if models else "暂无列表")
             self.load_jobs(force=True)
 
         self.background(lambda: fetch_models(self.data), loaded)
@@ -279,7 +295,26 @@ class SchedulerApp:
         return self.model_ids[index] if index >= 0 else ""
 
     def model_title(self, model):
-        return self.models.get(model, model or DEFAULT_MODEL)
+        choice = self.models.get(model)
+        return choice.name if choice else model or DEFAULT_MODEL
+
+    def selected_effort(self):
+        index = self.effort_box.current()
+        return self.effort_ids[index] if index >= 0 else ""
+
+    def update_efforts(self, *, keep_unavailable=False):
+        previous = self.selected_effort()
+        self.effort_ids = ["", *reasoning_options(self.models, self.selected_model())]
+        labels = [effort_title(effort) for effort in self.effort_ids]
+        if previous not in self.effort_ids:
+            if keep_unavailable:
+                self.effort_ids.append(previous)
+                labels.append(f"{effort_title(previous)}（不可用）")
+            else:
+                previous = ""
+                self.notice.set("思考等级已切换为默认。可选择新模型支持的档位。")
+        self.effort_box.configure(values=labels)
+        self.effort_box.current(self.effort_ids.index(previous))
 
     def selected_project(self):
         index = self.project_box.current()
@@ -320,6 +355,9 @@ class SchedulerApp:
             model = self.selected_model()
             if model and model not in self.models:
                 raise QueueError("选中的模型当前不可用，请重新选择。")
+            effort = self.selected_effort()
+            if effort and effort not in reasoning_options(self.models, model):
+                raise QueueError("这个思考等级当前不可用，请重新选择。")
             when = datetime.strptime(f"{self.day.get()} {self.hour.get()}:{self.minute.get()}", "%Y-%m-%d %H:%M")
             prompt = self.prompt.get("1.0", "end-1c")
             writable = self.writable.get()
@@ -344,7 +382,7 @@ class SchedulerApp:
             self.plan_table.see(str(job_id))
 
         self.background(lambda: add_message(self.data, chat, when, prompt, writable,
-                                            project_name=project_name, model=model), added)
+                                            project_name=project_name, model=model, reasoning_effort=effort), added)
 
     def job_project(self, job):
         chat = self.chats.get(job["thread_id"])
@@ -362,7 +400,8 @@ class SchedulerApp:
             preview = " ".join(row["prompt"].split())[:120]
             status = "等待重试" if row["state"] == "queued" and row["detail"] else STATES.get(row["state"], row["state"])
             self.plan_table.insert("", "end", iid=key,
-                                   values=(when, self.job_project(row), row["title"], self.model_title(row["model"]), status, preview),
+                                   values=(when, self.job_project(row), row["title"], self.model_title(row["model"]),
+                                           effort_title(row["reasoning_effort"]), status, preview),
                                    tags=("alternate",) if index % 2 else ())
         if selected and selected[0] in self.scheduled:
             self.plan_table.selection_set(selected[0])
@@ -411,7 +450,8 @@ class SchedulerApp:
         status = STATES.get(job["state"], job["state"])
         target = f"{self.job_project(job)} / {job['title']}"
         model = self.model_title(job["model"])
-        area.insert("end", f"{target}\n{when}  ·  {status}\n模型 {model}\n会话 ID {job['thread_id']}\n"
+        effort = effort_title(job["reasoning_effort"])
+        area.insert("end", f"{target}\n{when}  ·  {status}\n模型 {model}\n思考等级 {effort}\n会话 ID {job['thread_id']}\n"
                            f"{job['detail']}\n\n消息\n{job['prompt']}")
         folder = result_dir(self.data, job["id"])
         report = folder / "answer.md"

@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import closing, redirect_stderr, redirect_stdout
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 import json
 from pathlib import Path
@@ -25,14 +26,21 @@ CHAT_SOURCES = ("vscode", "cli", "appServer", "exec")
 OPERATION_ERRORS = (QueueError, OSError, sqlite3.Error, subprocess.TimeoutExpired)
 
 
+@dataclass(frozen=True)
+class ModelChoice:
+    name: str
+    efforts: tuple[str, ...]
+
+
 def message_db(data):
     db = connect(data)
     db.execute("""CREATE TABLE IF NOT EXISTS scheduled_messages (
         id INTEGER PRIMARY KEY, thread_id TEXT NOT NULL, title TEXT NOT NULL,
         send_at INTEGER NOT NULL, prompt TEXT NOT NULL, sandbox TEXT NOT NULL,
         state TEXT NOT NULL DEFAULT 'queued', retry_at INTEGER NOT NULL DEFAULT 0,
-        detail TEXT NOT NULL DEFAULT '', project_name TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '')""")
-    added_columns = {"project_name", "model"}
+        detail TEXT NOT NULL DEFAULT '', project_name TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '',
+        reasoning_effort TEXT NOT NULL DEFAULT '')""")
+    added_columns = {"project_name", "model", "reasoning_effort"}
     column_query = "SELECT name FROM pragma_table_info('scheduled_messages')"
     if added_columns - {row[0] for row in db.execute(column_query)}:
         with db:
@@ -96,8 +104,24 @@ def fetch_chat_catalog(data):
 
 def model_choices(request):
     params = {"includeHidden": False, "modelProvider": "openai"}
-    return {row["model"]: row.get("displayName") or row["model"]
-            for row in paginated(request, "model/list", params) if row.get("model") and not row.get("hidden")}
+    choices = {}
+    for row in paginated(request, "model/list", params):
+        model = row.get("model")
+        if model and not row.get("hidden"):
+            efforts = tuple(dict.fromkeys(option["reasoningEffort"] for option in row.get("supportedReasoningEfforts", [])
+                                         if option.get("reasoningEffort")))
+            choices[model] = ModelChoice(row.get("displayName") or model, efforts)
+    return choices
+
+
+def reasoning_options(models, model):
+    if model:
+        choice = models.get(model)
+        return choice.efforts if choice else ()
+    if not models:
+        return ()
+    first, *others = (choice.efforts for choice in models.values())
+    return tuple(effort for effort in first if all(effort in options for options in others))
 
 
 def fetch_models(data):
@@ -107,7 +131,7 @@ def fetch_models(data):
         return model_choices(request)
 
 
-def add_message(data, thread, send_at, prompt, writable, *, project_name="", model=""):
+def add_message(data, thread, send_at, prompt, writable, *, project_name="", model="", reasoning_effort=""):
     thread_id = str(UUID(thread["id"]))
     if not prompt.strip():
         raise QueueError("请填写要发送的消息。")
@@ -116,9 +140,10 @@ def add_message(data, thread, send_at, prompt, writable, *, project_name="", mod
     scheduler(data, "install")
     sandbox = "workspace-write" if writable else "read-only"
     with closing(message_db(data)) as db, db:
-        result = db.execute("INSERT INTO scheduled_messages(thread_id,title,send_at,prompt,sandbox,project_name,model) "
-                            "VALUES (?,?,?,?,?,?,?)",
-                            (thread_id, chat_title(thread), int(send_at.timestamp()), prompt, sandbox, project_name, model))
+        result = db.execute("INSERT INTO scheduled_messages(thread_id,title,send_at,prompt,sandbox,project_name,model,"
+                            "reasoning_effort) VALUES (?,?,?,?,?,?,?,?)",
+                            (thread_id, chat_title(thread), int(send_at.timestamp()), prompt, sandbox,
+                             project_name, model, reasoning_effort))
         return result.lastrowid
 
 
@@ -195,7 +220,7 @@ def send_message(db, data, codex, job, cwd):
     try:
         state, detail = run_codex(codex, cwd, job["prompt"], job["sandbox"], folder,
                                   datetime.now() + timedelta(minutes=RUN_MINUTES),
-                                  thread_id=job["thread_id"], model=job["model"])
+                                  thread_id=job["thread_id"], model=job["model"], reasoning_effort=job["reasoning_effort"])
         if state == "done":
             if ran_in_chat(folder, job["thread_id"]):
                 detail = "回复已保存。"
@@ -248,6 +273,8 @@ def dispatch_due(data):
                             state, detail = "defer", model_error
                         elif job["model"] not in models:
                             state, detail = "failed", f"当前账号的模型列表里没有 {job['model']}。请重新选择模型。"
+                        elif job["reasoning_effort"] and job["reasoning_effort"] not in models[job["model"]].efforts:
+                            state, detail = "failed", f"{job['model']} 当前不支持思考等级 {job['reasoning_effort']}。"
                     if state == "ready":
                         break
                     if state == "defer":

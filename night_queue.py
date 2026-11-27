@@ -247,7 +247,7 @@ def stop_process_tree(process):
     process.wait()
 
 
-def run_codex(codex, cwd, prompt_text, sandbox, folder, end, thread_id=None, *, model=""):
+def run_codex(codex, cwd, prompt_text, sandbox, folder, end, thread_id=None, *, model="", reasoning_effort=""):
     folder.mkdir(parents=True, exist_ok=False)
     report = folder / "answer.md"
     args = [str(codex), "exec", "--sandbox", sandbox,
@@ -259,6 +259,8 @@ def run_codex(codex, cwd, prompt_text, sandbox, folder, end, thread_id=None, *, 
         args.extend(["resume", "--all"])
     if model:
         args.append(f"--model={model}")
+    if reasoning_effort:
+        args.extend(["-c", f"model_reasoning_effort={json.dumps(reasoning_effort)}"])
     if thread_id is not None:
         args.append(thread_id)
     args.append("-")
